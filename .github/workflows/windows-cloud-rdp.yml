@@ -1,0 +1,128 @@
+
+name: Windows Cloud RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 360
+
+    steps:
+      - name: 1. Configure Windows for RDP
+        shell: powershell
+        run: |
+          # Enable Remote Desktop
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name 'fDenyTSConnections' -Value 0
+
+          # Keep Network Level Authentication enabled
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name 'UserAuthentication' -Value 1
+
+          # Enable firewall rules
+          Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
+
+          # High performance power plan
+          powercfg /setactive SCHEME_MIN
+
+          # Reduce unnecessary visual effects for RDP sessions
+          $rdp = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+          New-Item -Path $rdp -Force | Out-Null
+
+          New-ItemProperty -Path $rdp -Name 'fDisableWallpaper' `
+            -Value 1 -PropertyType DWord -Force | Out-Null
+
+          New-ItemProperty -Path $rdp -Name 'fDisableFullWindowDrag' `
+            -Value 1 -PropertyType DWord -Force | Out-Null
+
+          # Show system information
+          Get-CimInstance Win32_ComputerSystem |
+            Select-Object NumberOfLogicalProcessors,
+              @{N='RAM_GB';E={[math]::Round($_.TotalPhysicalMemory/1GB,2)}}
+
+      - name: 2. Create RDP Account
+        shell: powershell
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw "Add RDP_PASSWORD to GitHub Actions secrets first."
+          }
+
+          $Password = ConvertTo-SecureString `
+            $env:RDP_PASSWORD -AsPlainText -Force
+
+          if (Get-LocalUser -Name 'NvDAdmin' -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name 'NvDAdmin' -Password $Password
+          }
+          else {
+            New-LocalUser -Name 'NvDAdmin' `
+              -Password $Password `
+              -PasswordNeverExpires
+          }
+
+          Add-LocalGroupMember -Group 'Administrators' `
+            -Member 'NvDAdmin' -ErrorAction SilentlyContinue
+
+      - name: 3. Install and Connect Tailscale
+        shell: powershell
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTHKEY)) {
+            throw "TAILSCALE_AUTHKEY secret is missing."
+          }
+
+          $msi = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest `
+            'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' `
+            -OutFile $msi
+
+          Start-Process msiexec.exe `
+            -ArgumentList "/i `"$msi`" /quiet /norestart" `
+            -Wait
+
+          $ts = 'C:\Program Files\Tailscale\tailscale.exe'
+
+          if (!(Test-Path $ts)) {
+            throw "Tailscale installation failed."
+          }
+
+          Start-Sleep -Seconds 10
+
+          & $ts up `
+            --authkey="$env:TAILSCALE_AUTHKEY" `
+            --hostname="github-rdp-server" `
+            --accept-dns=false
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tailscale connection failed."
+          }
+
+          Start-Sleep -Seconds 10
+
+          $ts_ip = & $ts ip -4
+
+          if (!$ts_ip) {
+            throw "Could not obtain Tailscale IPv4 address."
+          }
+
+          Write-Host "======================================"
+          Write-Host "WINDOWS RDP SERVER IS READY"
+          Write-Host "Tailscale IP: $ts_ip"
+          Write-Host "Username: NvDAdmin"
+          Write-Host "Password: Stored securely in GitHub"
+          Write-Host "======================================"
+
+      - name: 4. Keep Server Alive
+        shell: powershell
+        run: |
+          for ($i = 1; $i -le 350; $i++) {
+            Start-Sleep -Seconds 60
+            Write-Host "Server running: $i / 350 minutes"
+          }
